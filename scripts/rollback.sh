@@ -1,21 +1,36 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Usage: scripts/rollback.sh <network> <admin-identity> <contract-id> <previous-wasm-path>
+#                            [--signer <identity>]... [--dry-run]
+#
+# Rolls a contract back to a previous WASM. The contract's configured admin set and threshold are read
+# before anything is submitted, and the run stops when the signers given here cannot meet the threshold.
+# --signer adds another admin co-signer; the admin-identity argument is the first one.
+
 ROLLBACK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$ROLLBACK_DIR/.." && pwd)"
 
 DRY_RUN=false
 POSITIONAL=()
+EXTRA_SIGNERS=()
 
-for arg in "$@"; do
-  case "$arg" in
+while [ "$#" -gt 0 ]; do
+  case "$1" in
     --dry-run) DRY_RUN=true ;;
+    --signer)
+      [ "$#" -ge 2 ] || { echo "ERROR: --signer needs an identity" >&2; exit 1; }
+      EXTRA_SIGNERS+=("$2")
+      shift
+      ;;
+    --signer=*) EXTRA_SIGNERS+=("${1#--signer=}") ;;
     --help)
-      sed -n '3,20p' "$0"
+      sed -n '3,10p' "$0"
       exit 0
       ;;
-    *) POSITIONAL+=("$arg") ;;
+    *) POSITIONAL+=("$1") ;;
   esac
+  shift
 done
 set -- "${POSITIONAL[@]+"${POSITIONAL[@]}"}"
 
@@ -24,6 +39,27 @@ ADMIN_IDENTITY="${2:?ERROR: admin-identity argument is required}"
 TARGET_CONTRACT_ID="${3:?ERROR: target-contract-id argument is required}"
 PREVIOUS_WASM_PATH="${4:?ERROR: previous-wasm-path argument is required}"
 ADMIN_ADDRESS=$(soroban keys address "$ADMIN_IDENTITY" 2>/dev/null || echo "$ADMIN_IDENTITY")
+
+# ── Admin signers ─────────────────────────────────────────────
+# The contract wants the admin set's co-signers in one call, and a deployment configured for M-of-N
+# needs M of them. The admin-identity stays first, so a single-admin contract submits exactly the same
+# one-element array it always did.
+SIGNER_ADDRESSES=("$ADMIN_ADDRESS")
+for identity in "${EXTRA_SIGNERS[@]+"${EXTRA_SIGNERS[@]}"}"; do
+  [ -n "$identity" ] || continue
+  address=$(soroban keys address "$identity" 2>/dev/null || echo "$identity")
+  duplicate=false
+  for seen in "${SIGNER_ADDRESSES[@]}"; do
+    [ "$seen" = "$address" ] && duplicate=true
+  done
+  [ "$duplicate" = true ] || SIGNER_ADDRESSES+=("$address")
+done
+
+SIGNERS_JSON=$(printf '["%s"' "${SIGNER_ADDRESSES[0]}")
+for address in "${SIGNER_ADDRESSES[@]:1}"; do
+  SIGNERS_JSON+=$(printf ',"%s"' "$address")
+done
+SIGNERS_JSON+=']'
 
 run() {
   if [ "$DRY_RUN" = true ]; then
@@ -60,6 +96,63 @@ fi
 PREVIOUS_WASM_HASH=$(sha256sum "$PREVIOUS_WASM_PATH" | awk '{print $1}')
 log "Previous WASM SHA-256: $PREVIOUS_WASM_HASH"
 
+# ── Check the configured admin threshold ──────────────────────
+# Nothing is submitted until the contract's own M-of-N configuration is satisfied, so a two-of-three
+# deployment cannot half-authorize a rollback and find out on chain.
+view() {
+  local out
+  out=$(soroban contract invoke \
+    --id "$TARGET_CONTRACT_ID" \
+    --source "$ADMIN_IDENTITY" \
+    --network "$NETWORK" \
+    -- \
+    "$@" 2>/dev/null) || return 1
+  out="${out#\"}"
+  out="${out%\"}"
+  printf '%s\n' "$out"
+}
+
+check_admin_threshold() {
+  local threshold configured_output="" configured=() provided=0 need
+  if ! threshold=$(view get_admin_threshold) || ! [[ "$threshold" =~ ^[0-9]+$ ]]; then
+    if [ "$DRY_RUN" = true ]; then
+      echo "[dry-run] could not read get_admin_threshold on $NETWORK; a live run stops here, before anything is submitted."
+      return 0
+    fi
+    echo "ERROR: could not read the contract's admin threshold (get_admin_threshold) on $NETWORK." >&2
+    echo "       Nothing was submitted. Check the network and the contract id, then run again." >&2
+    return 1
+  fi
+  configured_output=$(view get_admin_set) || configured_output=""
+  while IFS= read -r address; do
+    [ -n "$address" ] && configured+=("$address")
+  done < <(printf '%s' "$configured_output" | grep -oE '[GC][A-Z2-7]{55}' || true)
+
+  for address in "${SIGNER_ADDRESSES[@]}"; do
+    if [ "${#configured[@]}" -gt 0 ] && ! printf '%s\n' "${configured[@]}" | grep -qx "$address"; then
+      echo "ERROR: $address is not in the contract's admin set; nothing was submitted." >&2
+      echo "       Configured admins: ${configured[*]}" >&2
+      return 1
+    fi
+    provided=$((provided + 1))
+  done
+
+  if [ "$provided" -lt "$threshold" ]; then
+    need=$((threshold - provided))
+    echo "ERROR: this rollback is configured for $threshold of ${#configured[@]} admin signatures and $provided were given." >&2
+    echo "       Add $need more with --signer <identity>; nothing was submitted." >&2
+    for address in "${configured[@]+"${configured[@]}"}"; do
+      printf '%s\n' "${SIGNER_ADDRESSES[@]}" | grep -qx "$address" || echo "       missing: $address" >&2
+    done
+    return 1
+  fi
+  log "Admin threshold satisfied: $provided of ${#configured[@]} configured admins (threshold $threshold)"
+}
+
+if ! check_admin_threshold; then
+  exit 1
+fi
+
 # ── Step 0: Install the previous WASM ─────────────────────────
 log "Step 0: Installing previous WASM binary to ledger"
 if [ "$DRY_RUN" = true ]; then
@@ -76,7 +169,7 @@ fi
 log "Step 1: Proposing rollback upgrade (previous WASM hash)"
 if [ "$DRY_RUN" = true ]; then
   ROLLBACK_PROPOSAL_ID="<PROPOSAL_ID_PLACEHOLDER>"
-  echo "[dry-run] soroban contract invoke --id $TARGET_CONTRACT_ID --source $ADMIN_IDENTITY --network $NETWORK -- propose_upgrade --admin-signers '["\"$ADMIN_ADDRESS\""]' --new-wasm-hash $PREVIOUS_WASM_HASH"
+  echo "[dry-run] soroban contract invoke --id $TARGET_CONTRACT_ID --source $ADMIN_IDENTITY --network $NETWORK -- propose_upgrade --admin-signers '$SIGNERS_JSON' --new-wasm-hash $PREVIOUS_WASM_HASH"
 else
   PROPOSAL_OUTPUT=$(soroban contract invoke \
     --id "$TARGET_CONTRACT_ID" \
@@ -84,7 +177,7 @@ else
     --network "$NETWORK" \
     -- \
     propose_upgrade \
-    --admin-signers "[\"$ADMIN_ADDRESS\"]" \
+    --admin-signers "$SIGNERS_JSON" \
     --new-wasm-hash "$PREVIOUS_WASM_HASH" 2>&1)
   log "Proposal output: $PROPOSAL_OUTPUT"
 fi
@@ -105,7 +198,7 @@ fi
 
 log "Step 3: Executing rollback upgrade"
 if [ "$DRY_RUN" = true ]; then
-  echo "[dry-run] soroban contract invoke --id $TARGET_CONTRACT_ID --source $ADMIN_IDENTITY --network $NETWORK -- execute_upgrade --admin-signers '["\"$ADMIN_ADDRESS\""]'"
+  echo "[dry-run] soroban contract invoke --id $TARGET_CONTRACT_ID --source $ADMIN_IDENTITY --network $NETWORK -- execute_upgrade --admin-signers '$SIGNERS_JSON'"
 else
   EXECUTE_OUTPUT=$(soroban contract invoke \
     --id "$TARGET_CONTRACT_ID" \
@@ -113,7 +206,7 @@ else
     --network "$NETWORK" \
     -- \
     execute_upgrade \
-    --admin-signers "[\"$ADMIN_ADDRESS\"]" 2>&1)
+    --admin-signers "$SIGNERS_JSON" 2>&1)
   log "Execute output: $EXECUTE_OUTPUT"
 fi
 
