@@ -76,6 +76,9 @@ LOG_DIR="target/testnet-canary/$RUN_ID"
 mkdir -p "$LOG_DIR"
 REPORT_TMP="$LOG_DIR/report.md"
 STATUS=0
+EXECUTED_CHECKS=0
+VERIFIED_CHECKS=0
+PLANNED_INSTRUCTIONS=0
 
 append() {
   printf '%s\n' "$*" >> "$REPORT_TMP"
@@ -114,6 +117,8 @@ invoke() {
     return 0
   fi
 
+  EXECUTED_CHECKS=$((EXECUTED_CHECKS + 1))
+
   set +e
   "$@" > "$log" 2>&1
   local code=$?
@@ -121,14 +126,38 @@ invoke() {
 
   if [[ "$expect_fail" == "fail" && "$code" -ne 0 ]]; then
     append "Result: PASS (expected rejection)"
+    VERIFIED_CHECKS=$((VERIFIED_CHECKS + 1))
   elif [[ "$expect_fail" == "pass" && "$code" -eq 0 ]]; then
     append "Result: PASS"
+    VERIFIED_CHECKS=$((VERIFIED_CHECKS + 1))
   else
     append "Result: FAIL (exit $code)"
     STATUS=1
   fi
   append "Log: $log"
   append ""
+}
+
+# Record a printed command as a planned instruction only. It is never counted
+# as an executed or verified check, even when the echo itself succeeds.
+record_instruction() {
+  local id="$1"
+  local desc="$2"
+  shift 2
+  local log="$LOG_DIR/$id.log"
+
+  append "### $id - $desc"
+  append ""
+  append '```text'
+  append "$*"
+  append '```'
+  append ""
+
+  printf '[instruction] %s\n' "$*" > "$log"
+  append "Result: PLANNED (instruction only; not executed)"
+  append "Log: $log"
+  append ""
+  PLANNED_INSTRUCTIONS=$((PLANNED_INSTRUCTIONS + 1))
 }
 
 {
@@ -174,11 +203,11 @@ invoke "paused-submit" "Reject score submission while paused" fail \
 invoke "unpause" "Restore submissions" pass \
   stellar_cmd contract invoke --id "$CONTRACT_ID" --source "$OPERATOR_IDENTITY" --network "$NETWORK" -- unpause --admin_signers "[\"$ADMIN_ADDRESS\"]"
 
-invoke "rollback-dry-run" "Document rollback command without changing code" pass \
-  echo "stellar contract invoke --id $CONTRACT_ID --source $OPERATOR_IDENTITY --network $NETWORK -- propose_upgrade --new_wasm_hash <previous-reviewed-wasm-hash>"
+record_instruction "rollback-dry-run" "Document rollback command without changing code" \
+  "stellar contract invoke --id $CONTRACT_ID --source $OPERATOR_IDENTITY --network $NETWORK -- propose_upgrade --new_wasm_hash <previous-reviewed-wasm-hash>"
 
-invoke "signer-loss-dry-run" "Document signer-loss recovery command" pass \
-  echo "stellar contract invoke --id $CONTRACT_ID --source $OPERATOR_IDENTITY --network $NETWORK -- set_service <rotated-service-address>"
+record_instruction "signer-loss-dry-run" "Document signer-loss recovery command" \
+  "stellar contract invoke --id $CONTRACT_ID --source $OPERATOR_IDENTITY --network $NETWORK -- set_service <rotated-service-address>"
 
 invoke "reconciliation" "Re-read admin and service after reversible drill" pass \
   stellar_cmd contract invoke --id "$CONTRACT_ID" --source "$OPERATOR_IDENTITY" --network "$NETWORK" -- get_service
@@ -190,6 +219,13 @@ if [[ -f "$LOG_DIR/baseline-admin.log" && -f "$LOG_DIR/baseline-service.log" && 
   append "State digest file: $LOG_DIR/state-digests.txt"
   append ""
 fi
+
+append "## Outcome Summary"
+append ""
+append "- Executed checks: $EXECUTED_CHECKS"
+append "- Verified checks: $VERIFIED_CHECKS"
+append "- Planned instructions (not executed): $PLANNED_INSTRUCTIONS"
+append ""
 
 append "## Final Status"
 append ""
