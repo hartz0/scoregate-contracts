@@ -856,3 +856,6 @@ Contributions are welcome. ScoreGate is an open-source public good built for the
 
 <!-- handsoff-issue-537 -->
 - #537: Compute percentile ranks without saturating the numerator
+
+<!-- handsoff-issue-538 -->
+- #538: Prevent percentile documentation from prescribing an unreachable error
