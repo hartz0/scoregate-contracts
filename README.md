@@ -853,3 +853,6 @@ Contributions are welcome. ScoreGate is an open-source public good built for the
 
 <!-- handsoff-issue-376 -->
 - #376: Align Python model handling of unknown fields with JSON Schema
+
+<!-- handsoff-issue-577 -->
+- #577: Report malformed contract specification text without panicking
