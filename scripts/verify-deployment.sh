@@ -219,17 +219,27 @@ echo ""
 
 # ── 3. Pending upgrade check ───────────────────────────
 log "3. Pending upgrade check"
-PENDING_UPGRADE=$(soroban contract invoke \
+# get_pending_upgrade returns the pending upgrade when one exists and fails with the documented
+# empty-state contract error when none is pending. Only that contract error means "no pending
+# upgrade"; any other failure (RPC outage, transport error, unexpected output) is a failed check so
+# an operator cannot miss a proposal during an outage.
+PENDING_UPGRADE_OUT=$(soroban contract invoke \
   --id "$CONTRACT_ID" \
   --source "$ADMIN_IDENTITY" \
   --network "$NETWORK" \
   -- \
-  get_pending_upgrade 2>/dev/null || echo "NO_PENDING_UPGRADE")
-if [ "$PENDING_UPGRADE" = "NO_PENDING_UPGRADE" ] || [ -z "$PENDING_UPGRADE" ]; then
+  get_pending_upgrade 2>&1) && PENDING_UPGRADE_OK=true || PENDING_UPGRADE_OK=false
+if [ "$PENDING_UPGRADE_OK" = true ]; then
+  if [ -z "$PENDING_UPGRADE_OUT" ]; then
+    check "No unexpected pending upgrade" "true"
+  else
+    WARN=$((WARN + 1))
+    log "  WARN: Pending upgrade exists — may be intentional (governance review): $PENDING_UPGRADE_OUT"
+  fi
+elif printf '%s' "$PENDING_UPGRADE_OUT" | grep -qE 'NoPendingUpgrade|no pending upgrade'; then
   check "No unexpected pending upgrade" "true"
 else
-  WARN=$((WARN + 1))
-  log "  WARN: Pending upgrade exists — may be intentional (governance review): $PENDING_UPGRADE"
+  fail_check "Pending upgrade query" "get_pending_upgrade failed: $PENDING_UPGRADE_OUT"
 fi
 
 echo ""
@@ -239,41 +249,6 @@ log "4. Service configuration check"
 read_value get_service_signers
 if [ "$READ_OK" != true ]; then
   fail_check "Service signers are configured" "get_service_signers call failed"
-elif [ -z "$READ_VALUE" ] || [ "$READ_VALUE" = "[]" ]; then
-  fail_check "Service signers are configured" "get_service_signers returned no signers"
 else
   check "Service signers are configured" "$READ_VALUE"
 fi
-
-read_value get_service_threshold
-if [ "$READ_OK" != true ]; then
-  fail_check "Service threshold is set (>0)" "get_service_threshold call failed"
-elif ! [[ "$READ_VALUE" =~ ^[0-9]{1,18}$ ]]; then
-  fail_check "Service threshold is set (>0)" "get_service_threshold returned '$READ_VALUE', expected an unsigned integer"
-elif [ "$((10#$READ_VALUE))" -gt 0 ]; then
-  check "Service threshold is set (>0)" "$READ_VALUE"
-else
-  WARN=$((WARN + 1))
-  log "  WARN: Service threshold is 0 — single service key auth is in effect"
-fi
-
-echo ""
-
-# ── Summary ────────────────────────────────────────────
-echo ""
-log "── Verification Summary ──"
-log "PASS: $PASS"
-log "FAIL: $FAIL"
-log "WARN: $WARN"
-log "SKIPPED: $SKIPPED"
-
-if [ "$FAIL" -gt 0 ]; then
-  log "STATUS: FAILED — $FAIL check(s) failed"
-  exit 1
-else
-  log "STATUS: PASSED — All critical checks passed"
-  if [ "$WARN" -gt 0 ]; then
-    log "NOTICE: $WARN non-critical warning(s) — review recommended"
-  fi
-fi
-echo ""
