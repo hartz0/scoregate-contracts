@@ -287,7 +287,19 @@ fn write_if_changed(path: &Path, contents: &str) -> Result<bool> {
             Ok(true)
         }
     }
-    Ok(true)
+}
+
+/// In check mode: return true (changed) if the file differs from `contents`
+/// without writing.  In regeneration mode: delegate to `write_if_changed`.
+fn sync_artifact(path: &Path, contents: &str, check: bool) -> Result<bool> {
+    if check {
+        match std::fs::read_to_string(path) {
+            Ok(existing) => Ok(existing != contents),
+            Err(_) => Ok(true),
+        }
+    } else {
+        write_if_changed(path, contents)
+    }
 }
 
 fn print_usage() {
