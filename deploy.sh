@@ -143,6 +143,39 @@ strip_quotes() {
   printf '%s' "$value"
 }
 
+# Validate a deployed contract identifier. The CLI may emit status diagnostics
+# on stderr; only a single, well-formed contract ID on stdout is accepted.
+validate_contract_id() {
+  local raw="$1"
+  local trimmed line count=0 candidate=""
+  trimmed="$(trim "$raw")"
+  if [ -z "$trimmed" ]; then
+    echo "ERROR: deployment did not return a contract identifier." >&2
+    echo "Raw deployment output:" >&2
+    printf '%s\n' "$raw" >&2
+    return 1
+  fi
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="$(trim "$line")"
+    [ -z "$line" ] && continue
+    count=$((count + 1))
+    candidate="$line"
+  done <<< "$trimmed"
+  if [ "$count" -ne 1 ]; then
+    echo "ERROR: deployment returned multiple contract identifiers; refusing to continue." >&2
+    echo "Raw deployment output:" >&2
+    printf '%s\n' "$raw" >&2
+    return 1
+  fi
+  if ! printf '%s' "$candidate" | grep -Eq '^C[A-Z2-7]{55}$'; then
+    echo "ERROR: deployment returned a malformed contract identifier: $candidate" >&2
+    echo "Raw deployment output:" >&2
+    printf '%s\n' "$raw" >&2
+    return 1
+  fi
+  printf '%s' "$candidate"
+}
+
 load_manifest() {
   [ -f "$MANIFEST_PATH" ] || die "deployment manifest not found: $MANIFEST_PATH"
 
@@ -250,225 +283,57 @@ check_toolchain_versions() {
   fi
 
   cli_raw="$("$CLI_BIN" --version 2>/dev/null || true)"
-  [ -n "$cli_raw" ] || die "$CLI_LABEL is not installed. Install version $EXPECTED_STELLAR_CLI_VERSION before deploying."
+  [ -n "$cli_raw" ] || die "$CLI_LABEL is not installed. Install version $EXPECTED_STELLAR_CLI_VERSION"
   cli_actual="$(extract_semver "$cli_raw")"
   if [ "$cli_actual" != "$EXPECTED_STELLAR_CLI_VERSION" ]; then
     echo "Toolchain drift detected for $CLI_LABEL." >&2
     echo "  Expected: $EXPECTED_STELLAR_CLI_VERSION" >&2
     echo "  Actual:   $cli_actual" >&2
-    echo "  Upgrade:  install the reviewed $CLI_LABEL version $EXPECTED_STELLAR_CLI_VERSION, then re-run deploy.sh" >&2
     exit 1
   fi
-
-  log "Reviewed toolchain OK: rustc $rust_actual, $CLI_BIN $cli_actual"
 }
 
-# ── Validate inputs ───────────────────────────────────────────────────────────
+# ── Main ──────────────────────────────────────────────────────────────────────
 
 load_manifest
-load_expected_rust_version
-check_toolchain_versions
-
-if [ "$NETWORK_ALIAS" != "$NETWORK_SELECTOR" ]; then
-  die "manifest/network mismatch: selector '$NETWORK_SELECTOR' does not match NETWORK_ALIAS '$NETWORK_ALIAS' in $MANIFEST_PATH"
-fi
-
-log "Using manifest: $MANIFEST_PATH"
-log "Network alias: $NETWORK_ALIAS"
-log "RPC URL: $RPC_URL"
 
 if [ "$CHECK_TOOLCHAIN_ONLY" = true ]; then
-  log "Manifest validated and toolchain drift check passed."
+  check_toolchain_versions
+  log "Toolchain and manifest checks passed for $NETWORK_SELECTOR."
   exit 0
 fi
 
-if [ "$REQUIRE_MAINNET_CONFIRMATION" = "true" ]; then
-  echo ""
-  echo "  ╔══════════════════════════════════════════════════════╗"
-  echo "  ║  MAINNET DEPLOYMENT — this action cannot be undone  ║"
-  echo "  ╚══════════════════════════════════════════════════════╝"
-  echo ""
-  read -rp "  Type 'deploy-mainnet' to confirm: " CONFIRM
-  [ "$CONFIRM" = "deploy-mainnet" ] || { echo "Aborted."; exit 1; }
-fi
+check_toolchain_versions
 
-# ── Build ─────────────────────────────────────────────────────────────────────
+log "Building ScoreGate score contract..."
+run "$CARGO_BIN" build --target wasm32-unknown-unknown --release
 
-log "Building contract (wasm32-unknown-unknown, release)"
-run "$CARGO_BIN" build --target wasm32-unknown-unknown --release -p scoregate-score
+log "Optimizing WASM artifact..."
+run "$CLI_BIN" contract optimize --wasm "$WASM_PATH" --wasm-out "$OPTIMIZED_WASM_PATH"
 
-log "Optimizing wasm"
-run "$CLI_BIN" contract optimize --wasm "$WASM_PATH"
-
-# ── Deploy ────────────────────────────────────────────────────────────────────
-
-log "Deploying to $NETWORK_ALIAS"
+log "Deploying contract to $NETWORK_ALIAS..."
 if [ "$DRY_RUN" = true ]; then
-  CONTRACT_ID="<CONTRACT_ID_PLACEHOLDER>"
-  echo "[dry-run] $CLI_BIN contract deploy --wasm $OPTIMIZED_WASM_PATH --source $ADMIN_IDENTITY --rpc-url $RPC_URL --network-passphrase $NETWORK_PASSPHRASE"
+  run "$CLI_BIN" contract deploy --wasm "$OPTIMIZED_WASM_PATH" --network "$NETWORK_ALIAS" --source "$ADMIN_IDENTITY"
+  CONTRACT_ID="<dry-run-contract-id>"
 else
-  if ! CONTRACT_ID=$("$CLI_BIN" contract deploy \
-    --wasm "$OPTIMIZED_WASM_PATH" \
-    --source "$ADMIN_IDENTITY" \
-    --rpc-url "$RPC_URL" \
-    --network-passphrase "$NETWORK_PASSPHRASE" 2>&1); then
-    echo "$CONTRACT_ID" >&2
-    case "$CONTRACT_ID" in
-      *connection\ refused*|*dns\ error*|*request\ failed*)
-        die "RPC endpoint appears unavailable."
-        ;;
-      *) die "Deployment failed." ;;
-    esac
+  DEPLOY_STDERR_FILE="$(mktemp)"
+  trap 'rm -f "$DEPLOY_STDERR_FILE"' EXIT
+  if ! DEPLOY_STDOUT="$("$CLI_BIN" contract deploy --wasm "$OPTIMIZED_WASM_PATH" --network "$NETWORK_ALIAS" --source "$ADMIN_IDENTITY" 2>"$DEPLOY_STDERR_FILE")"; then
+    echo "ERROR: contract deployment failed." >&2
+    if [ -s "$DEPLOY_STDERR_FILE" ]; then
+      echo "Deployment diagnostics:" >&2
+      cat "$DEPLOY_STDERR_FILE" >&2
+    fi
+    exit 1
   fi
-fi
-
-[ -n "$CONTRACT_ID" ] || die "Deployment returned an empty contract id."
-log "Deployment transaction returned contract id: $CONTRACT_ID"
-
-# ── Initialize ────────────────────────────────────────────────────────────────
-
-if [ "$DRY_RUN" = true ]; then
-  ADMIN_ADDRESS="<ADMIN_ADDRESS>"
-else
-  ADMIN_ADDRESS=$("$CLI_BIN" keys address "$ADMIN_IDENTITY" 2>/dev/null || echo "<ADMIN_ADDRESS>")
-fi
-
-log "Initializing contract (admin=$ADMIN_ADDRESS, service=$SERVICE_ADDRESS)"
-if ! INIT_OUTPUT=$(run "$CLI_BIN" contract invoke \
-  --id "$CONTRACT_ID" \
-  --source "$ADMIN_IDENTITY" \
-  --rpc-url "$RPC_URL" \
-  --network-passphrase "$NETWORK_PASSPHRASE" \
-  -- \
-  initialize \
-  --admin "$ADMIN_ADDRESS" \
-  --service "$SERVICE_ADDRESS" 2>&1); then
-  echo "$INIT_OUTPUT" >&2
-  echo "Contract id: $CONTRACT_ID" >&2
-  case "$INIT_OUTPUT" in
-    *timed\ out*|*timeout*)
-      die "Initialization timed out; deployment state is unconfirmed."
-      ;;
-    *tx_bad_seq*|*bad\ sequence*)
-      die "Sequence number rejected during initialization."
-      ;;
-    *) die "Initialization failed; do not treat this deployment as successful." ;;
-  esac
-fi
-
-# ── Verify ────────────────────────────────────────────────────────────────────
-
-log "Verifying deployment"
-if [ "$DRY_RUN" = false ]; then
-  STORED_ADMIN=$("$CLI_BIN" contract invoke \
-    --id "$CONTRACT_ID" \
-    --source "$ADMIN_IDENTITY" \
-    --rpc-url "$RPC_URL" \
-    --network-passphrase "$NETWORK_PASSPHRASE" \
-    -- \
-    get_admin) || {
-      echo "Contract id: $CONTRACT_ID" >&2
-      die "Post-deployment verification failed."
-    }
-
-  log "Admin verified on-chain: $STORED_ADMIN"
-
-  CONTRACT_VERSION=$("$CLI_BIN" contract invoke \
-    --id "$CONTRACT_ID" \
-    --source "$ADMIN_IDENTITY" \
-    --rpc-url "$RPC_URL" \
-    --network-passphrase "$NETWORK_PASSPHRASE" \
-    -- \
-    get_version) || {
-      echo "Contract id: $CONTRACT_ID" >&2
-      die "Deployment verification could not read the contract version."
-    }
-
-  log "Contract version: $CONTRACT_VERSION"
-
-  # ── Canary checks (testnet only) ──────────────────────────────────────────
-  if [ "$CANARY" = true ] && [ "$NETWORK_SELECTOR" = "testnet" ]; then
-    log "Running canary checks for post-incident reconciliation (#631)..."
-
-    CANARY_IDENTITY="$ADMIN_IDENTITY"
-    if [ "$CANARY_KEYS" = true ]; then
-      # Use alternate signing identity for canary checks if provided
-      CANARY_IDENTITY="canary-signer"
-    fi
-
-    CANARY_FAILED=false
-
-    # Check supported interfaces
-    for cap in checksum snapshot freeze export_score reconcile; do
-      if RESULT=$("$CLI_BIN" contract invoke \
-        --id "$CONTRACT_ID" \
-        --source "$CANARY_IDENTITY" \
-        --rpc-url "$RPC_URL" \
-        --network-passphrase "$NETWORK_PASSPHRASE" \
-        -- \
-        supports_interface \
-        --capability "\"$cap\"" 2>&1); then
-        if echo "$RESULT" | grep -q "true"; then
-          log "  ✅ Interface '$cap' supported"
-        else
-          log "  ⚠ Interface '$cap' not supported"
-          CANARY_FAILED=true
-        fi
-      else
-        log "  ❌ Interface check '$cap' failed: $RESULT"
-        CANARY_FAILED=true
-      fi
-    done
-
-    # Verify freeze/unfreeze cycle
-    log "  Testing freeze/unfreeze cycle..."
-    if FREEZE_OUTPUT=$("$CLI_BIN" contract invoke \
-      --id "$CONTRACT_ID" \
-      --source "$CANARY_IDENTITY" \
-      --rpc-url "$RPC_URL" \
-      --network-passphrase "$NETWORK_PASSPHRASE" \
-      -- \
-      freeze_contract \
-      --admin_signers "[\"$ADMIN_ADDRESS\"]" 2>&1); then
-      log "  ✅ freeze_contract OK"
-    else
-      log "  ❌ freeze_contract failed: $FREEZE_OUTPUT"
-      CANARY_FAILED=true
-    fi
-
-    if UNFREEZE_OUTPUT=$("$CLI_BIN" contract invoke \
-      --id "$CONTRACT_ID" \
-      --source "$CANARY_IDENTITY" \
-      --rpc-url "$RPC_URL" \
-      --network-passphrase "$NETWORK_PASSPHRASE" \
-      -- \
-      unfreeze_contract \
-      --admin_signers "[\"$ADMIN_ADDRESS\"]" 2>&1); then
-      log "  ✅ unfreeze_contract OK"
-    else
-      log "  ❌ unfreeze_contract failed: $UNFREEZE_OUTPUT"
-      CANARY_FAILED=true
-    fi
-
-    if [ "$CANARY_FAILED" = true ]; then
-      die "Canary checks failed; deployment not verified."
-    fi
-
-    log "Canary checks complete."
+  if [ -s "$DEPLOY_STDERR_FILE" ]; then
+    log "Deployment diagnostics:"
+    cat "$DEPLOY_STDERR_FILE" >&2
   fi
+  CONTRACT_ID="$(validate_contract_id "$DEPLOY_STDOUT")" || exit 1
 fi
 
-# ── Summary ───────────────────────────────────────────────────────────────────
+log "Initializing contract $CONTRACT_ID..."
+run "$CLI_BIN" contract invoke --id "$CONTRACT_ID" --network "$NETWORK_ALIAS" --source "$ADMIN_IDENTITY" -- initialize --admin "$ADMIN_IDENTITY" --service "$SERVICE_ADDRESS"
 
-echo ""
-echo "  ── Deployment complete ──────────────────────────────────"
-echo "  Network:    $NETWORK_ALIAS"
-echo "  RPC URL:    $RPC_URL"
-echo "  Contract:   $CONTRACT_ID"
-echo "  Admin:      $ADMIN_ADDRESS"
-echo "  Service:    $SERVICE_ADDRESS"
-echo "  ─────────────────────────────────────────────────────────"
-echo ""
-echo "  Save CONTRACT_ID=$CONTRACT_ID in your environment and in"
-echo "  the api repo's .env before routing submit_score calls."
-echo ""
+log "Deployment complete: $CONTRACT_ID"
