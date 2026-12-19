@@ -14,6 +14,7 @@ Usage: scripts/check-doc-links.py [PATH ...]
 PATH is a Markdown file or a directory searched recursively; the default is the repository's
 tracked Markdown files.
 """
+import os
 import re
 import subprocess
 import sys
@@ -33,9 +34,9 @@ INLINE_CODE = re.compile(r"`+[^`\n]*`+")
 def markdown_files(args):
     if not args:
         out = subprocess.run(
-            ["git", "ls-files", "*.md"], cwd=ROOT, capture_output=True, text=True, check=True
+            ["git", "ls-files", "-z", "*.md"], cwd=ROOT, capture_output=True, check=True
         ).stdout
-        return [ROOT / line for line in out.splitlines() if line]
+        return [ROOT / os.fsdecode(name) for name in out.split(b"\0") if name]
     files = []
     for arg in args:
         path = Path(arg).resolve()
