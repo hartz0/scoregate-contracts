@@ -20,6 +20,10 @@ ASSET_PAIR="XLM_USDC"
 OUTPUT="docs/reports/testnet-canary-rehearsal.md"
 DRY_RUN=false
 
+# Reviewed rehearsal networks. This script must never target mainnet or any
+# network alias that has not been explicitly approved for canary rehearsal.
+ALLOWED_REHEARSAL_NETWORKS=("testnet" "futurenet")
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --network) NETWORK="${2:?missing value for --network}"; shift 2 ;;
@@ -48,6 +52,19 @@ if [[ "${#missing[@]}" -gt 0 ]]; then
   echo "missing required arguments: ${missing[*]}" >&2
   exit 2
 fi
+
+network_allowed=false
+for allowed in "${ALLOWED_REHEARSAL_NETWORKS[@]}"; do
+  if [[ "$NETWORK" == "$allowed" ]]; then
+    network_allowed=true
+    break
+  fi
+done
+if [[ "$network_allowed" != true ]]; then
+  echo "refusing to run testnet rehearsal on network '$NETWORK'; allowed networks: ${ALLOWED_REHEARSAL_NETWORKS[*]}" >&2
+  exit 2
+fi
+
 [[ -n "$WALLET_ADDRESS" ]] || WALLET_ADDRESS="$ADMIN_ADDRESS"
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
