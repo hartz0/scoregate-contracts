@@ -85,6 +85,152 @@ SKIP_LIST = {
 
 # ── Rust symbol index ─────────────────────────────────────────────────────────
 
+def strip_comments_and_strings(text: str) -> str:
+    """Return `text` with every `//` line comment, `/* */` block comment
+    (nesting-aware, since Rust allows nested block comments), string literal
+    (`"..."`, escaped), and raw string literal (`r"..."`, `r#"..."#`, with any
+    number of `#`, including the `b`/`br` prefixed byte-string forms) replaced
+    by whitespace of the same length (newlines preserved as newlines so line
+    numbers of anything downstream stay meaningful). Char literals (`'a'`,
+    `'\\n'`) are also blanked; lifetimes (`'a`) are left alone since they have
+    no closing quote and are not string-like data.
+
+    This exists so a declaration name that only appears inside a comment or a
+    string (e.g. `// fn removed_entry() {}` or a doc example embedded as a
+    string) is never mistaken for a real Rust declaration (issue #453).
+    """
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    blank = lambda s: "".join("\n" if ch == "\n" else " " for ch in s)
+    raw_str_re = re.compile(r'(?:b)?r(#*)"')
+
+    while i < n:
+        # line comment
+        if text.startswith("//", i):
+            start = i
+            nl = text.find("\n", i)
+            i = n if nl == -1 else nl
+            out.append(blank(text[start:i]))
+            continue
+
+        # block comment (nesting-aware)
+        if text.startswith("/*", i):
+            start = i
+            depth = 1
+            i += 2
+            while i < n and depth > 0:
+                if text.startswith("/*", i):
+                    depth += 1
+                    i += 2
+                elif text.startswith("*/", i):
+                    depth -= 1
+                    i += 2
+                else:
+                    i += 1
+            out.append(blank(text[start:i]))
+            continue
+
+        # raw / byte-raw string: r"...", r#"..."#, br##"..."##, etc.
+        m = raw_str_re.match(text, i)
+        if m:
+            start = i
+            hashes = m.group(1)
+            closing = '"' + hashes
+            end = text.find(closing, m.end())
+            i = n if end == -1 else end + len(closing)
+            out.append(blank(text[start:i]))
+            continue
+
+        # regular / byte string literal
+        if text[i] == '"' or (text[i] == 'b' and i + 1 < n and text[i + 1] == '"'):
+            start = i
+            i += 1 if text[i] == '"' else 2
+            while i < n:
+                if text[i] == "\\":
+                    i += 2
+                    continue
+                i += 1
+                if text[i - 1] == '"':
+                    break
+            out.append(blank(text[start:i]))
+            continue
+
+        # char literal vs. lifetime: a char literal always has a closing `'`
+        # within a short, bounded lookahead (plain char, or a `\`-escape,
+        # possibly `\xNN` / `\u{...}`); a lifetime (`'a`) never closes.
+        if text[i] == "'":
+            j = i + 1
+            if j < n and text[j] == "\\":
+                j += 1
+                if j < n and text[j] == "x" and j + 2 < n:
+                    j += 3
+                elif j < n and text[j] == "u":
+                    close_brace = text.find("}", j)
+                    j = close_brace + 1 if close_brace != -1 else j + 1
+                else:
+                    j += 1
+                if j < n and text[j] == "'":
+                    out.append(blank(text[i:j + 1]))
+                    i = j + 1
+                    continue
+            elif j + 1 < n and text[j + 1] == "'":
+                out.append(blank(text[i:j + 2]))
+                i = j + 2
+                continue
+            # lifetime — not string-like data, leave as-is
+            out.append(text[i])
+            i += 1
+            continue
+
+        out.append(text[i])
+        i += 1
+
+    return "".join(out)
+
+
+def index_rust_text(text: str, add, modules: set) -> None:
+    """Scan one Rust source file's text (with comments/strings already
+    stripped) for fn/const/type/variant/field/mod declarations, calling
+    `add(name, role)` for each and recording module names into `modules`."""
+    text = strip_comments_and_strings(text)
+    # modules: `mod name;` / `mod name {`
+    for m in re.finditer(r"\bmod\s+([A-Za-z_]\w*)", text):
+        modules.add(m.group(1))
+    # functions (any visibility, including private helpers)
+    for m in re.finditer(
+        r"\bfn\s+([A-Za-z_]\w*)\s*\(", text
+    ):
+        add(m.group(1), "fn")
+    # consts
+    for m in re.finditer(
+        r"\bconst\s+([A-Z][A-Z0-9_]*)\s*:", text
+    ):
+        add(m.group(1), "const")
+    # types
+    for m in re.finditer(
+        r"\b(?:struct|enum|type|union)\s+([A-Z][A-Za-z0-9_]*)\b", text
+    ):
+        add(m.group(1), "type")
+    # enum variants (inside enum bodies only — do NOT index arbitrary
+    # CamelCase from doc comments, which would let drift hide)
+    for em in re.finditer(r"\benum\s+([A-Z]\w*)\s*\{([^}]*)\}", text):
+        body = em.group(2)
+        for vm in re.finditer(
+            r"^\s+([A-Z][A-Za-z0-9_]*)\s*(?:\(|,|=|$)", body, re.M
+        ):
+            add(vm.group(1), "enum_variant")
+    # struct fields
+    for sm in re.finditer(
+        r"\bstruct\s+([A-Z]\w*)\s*\{([^}]*)\}", text
+    ):
+        body = sm.group(2)
+        for fm in re.finditer(
+            r"^\s+(?:pub\s+)?([a-z_]\w*)\s*:", body, re.M
+        ):
+            add(fm.group(1), "field")
+
+
 def build_rust_index() -> dict:
     """Return {symbol: set_of_roles} for every fn/const/type/variant/field/mod
     defined in the contract sources."""
@@ -99,42 +245,7 @@ def build_rust_index() -> dict:
         if not src_dir.is_dir():
             continue
         for rs in sorted(src_dir.rglob("*.rs")):
-            text = rs.read_text(encoding="utf-8")
-            # modules: `mod name;` / `mod name {`
-            for m in re.finditer(r"\bmod\s+([A-Za-z_]\w*)", text):
-                modules.add(m.group(1))
-            # functions (any visibility, including private helpers)
-            for m in re.finditer(
-                r"\bfn\s+([A-Za-z_]\w*)\s*\(", text
-            ):
-                add(m.group(1), "fn")
-            # consts
-            for m in re.finditer(
-                r"\bconst\s+([A-Z][A-Z0-9_]*)\s*:", text
-            ):
-                add(m.group(1), "const")
-            # types
-            for m in re.finditer(
-                r"\b(?:struct|enum|type|union)\s+([A-Z][A-Za-z0-9_]*)\b", text
-            ):
-                add(m.group(1), "type")
-            # enum variants (inside enum bodies only — do NOT index arbitrary
-            # CamelCase from doc comments, which would let drift hide)
-            for em in re.finditer(r"\benum\s+([A-Z]\w*)\s*\{([^}]*)\}", text):
-                body = em.group(2)
-                for vm in re.finditer(
-                    r"^\s+([A-Z][A-Za-z0-9_]*)\s*(?:\(|,|=|$)", body, re.M
-                ):
-                    add(vm.group(1), "enum_variant")
-            # struct fields
-            for sm in re.finditer(
-                r"\bstruct\s+([A-Z]\w*)\s*\{([^}]*)\}", text
-            ):
-                body = sm.group(2)
-                for fm in re.finditer(
-                    r"^\s+(?:pub\s+)?([a-z_]\w*)\s*:", body, re.M
-                ):
-                    add(fm.group(1), "field")
+            index_rust_text(rs.read_text(encoding="utf-8"), add, modules)
 
     # file-backed modules (e.g. `constants` from constants.rs) — files are
     # scanned as whole modules, so only the file stem matters for `mod::sym`
@@ -321,9 +432,14 @@ def selftest() -> int:
     """Verify the checker passes on the real mapping and fails on bad input."""
     failures = 0
 
-    if not run_check(MAPPING):
-        print("selftest: real mapping failed", file=sys.stderr)
-        failures += 1
+    # 1. Passes on the real (fixed) mapping.
+    real_failures = check_mapping(MAPPING, rust_index, tla_index, verbose=True)
+    if real_failures:
+        print("SELFTEST FAIL: real mapping must pass, but failed on:")
+        for line_no, sym, kind, span in real_failures:
+            print(f"  line {line_no}: {sym!r} ({kind}) in {span[:60]!r}")
+        return 1
+    print("SELFTEST PASS (1/4): real mapping has no missing symbols")
 
     with tempfile.TemporaryDirectory() as tmp:
         tmpdir = Path(tmp)
@@ -334,6 +450,19 @@ def selftest() -> int:
         if run_check(empty):
             print("selftest: empty document unexpectedly passed", file=sys.stderr)
             failures += 1
+
+        # Headings-only document must fail (issue #560).
+        headings = tmpdir / "headings.md"
+        headings.write_text("# Title\n\n## Section\n", encoding="utf-8")
+        if run_check(headings):
+            print("selftest: headings-only document unexpectedly passed", file=sys.stderr)
+            failures += 1
+
+        # Injected bad reference must fail.
+        bad = tmpdir / "bad.md"
+        bad.write_text("`finalize_consensus()`\n", encoding="utf-8")
+        if run_check(bad):
+
 
         # Headings-only document must fail (issue #560).
         headings = tmpdir / "headings.md"

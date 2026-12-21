@@ -261,21 +261,45 @@ else
   read_value get_service_signers
   if [ "$READ_OK" != true ]; then
     fail_check "Service signers are configured" "get_service_signers call failed"
-  elif [ -z "$READ_VALUE" ] || [ "$READ_VALUE" = "[]" ]; then
-    fail_check "Service signers are configured" "get_service_signers returned no signers"
   else
-    check "Service signers are configured" "$READ_VALUE"
+    SIGNERS_JSON="$READ_VALUE"
+    # Count distinct signer identities in the returned array. Each entry is a quoted string; the
+    # array may be empty ("[]") or span multiple lines.
+    DISTINCT_SIGNERS=$(printf '%s' "$SIGNERS_JSON" \
+      | grep -oE '"[^"]+"' | sort -u | wc -l | tr -d ' ')
+    if [ "$DISTINCT_SIGNERS" -gt 0 ]; then
+      check "Service signers are configured" "$DISTINCT_SIGNERS"
+    else
+      fail_check "Service signers are configured" "get_service_signers returned no signer identities"
+    fi
+
+    read_value get_service_threshold
+    if [ "$READ_OK" != true ]; then
+      fail_check "Service signing threshold is configured" "get_service_threshold call failed"
+    elif ! [[ "$READ_VALUE" =~ ^[0-9]{1,18}$ ]]; then
+      fail_check "Service signing threshold is configured" "get_service_threshold returned '$READ_VALUE', expected an unsigned integer"
+    elif [ "$((10#$READ_VALUE))" -lt 1 ]; then
+      fail_check "Service signing threshold is configured" "get_service_threshold returned $READ_VALUE, expected a positive threshold"
+    elif [ "$((10#$READ_VALUE))" -gt "$DISTINCT_SIGNERS" ]; then
+      fail_check "Service signing threshold is attainable" "threshold $READ_VALUE exceeds $DISTINCT_SIGNERS distinct signer(s)"
+    else
+      check "Service signing threshold is attainable" "$READ_VALUE of $DISTINCT_SIGNERS"
+    fi
+  fi
+fi
   fi
 fi
 
 echo ""
 
 # ── Summary ────────────────────────────────────────────
-log "Summary: PASS=$PASS FAIL=$FAIL WARN=$WARN SKIPPED=$SKIPPED PLANNED=$PLANNED"
+log "Verification summary: $PASS passed, $FAIL failed, $WARN warnings, $SKIPPED skipped, $PLANNED planned"
 if [ "$DRY_RUN" = true ]; then
   log "DRY-RUN complete: $PLANNED planned check(s); no contract calls were executed"
   exit 0
 fi
 if [ "$FAIL" -gt 0 ]; then
+  log "Deployment verification FAILED"
   exit 1
 fi
+log "Deployment verification PASSED"
