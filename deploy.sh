@@ -218,11 +218,29 @@ detect_cli() {
   die "neither 'stellar' nor 'soroban' was found in PATH"
 }
 
+# extract_semver <tool-name> <raw-banner>
+#
+# Extract the semantic version token reported by the actual tool, retaining
+# any prerelease/build suffix (e.g. "1.2.3-beta.1+build.5").
+#
+# Matching policy (see check_toolchain_versions):
+#   * The version token must be the one attached to the tool's own name in the
+#     banner (e.g. "rustc 1.80.0 (...)" or "stellar 21.0.0 (...)"); unrelated
+#     numbers printed elsewhere in the banner are ignored.
+#   * Only an exact stable release matches the reviewed manifest version.
+#     Prerelease and build-metadata suffixes are retained and therefore fail
+#     the equality check against a stable reviewed version (e.g. "1.80.0-beta.1"
+#     does not satisfy "1.80.0").
 extract_semver() {
-  local raw="$1"
+  local tool="$1"
+  local raw="$2"
   local version
-  version="$(printf '%s\n' "$raw" | grep -Eo '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1 || true)"
-  [ -n "$version" ] || die "could not parse a semantic version from: $raw"
+  version="$(printf '%s\n' "$raw" \
+    | grep -Eio "(^|[^[:alnum:]_-])${tool}[[:space:]]+v?[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?" \
+    | head -n 1 \
+    | grep -Eo 'v?[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?' \
+    | sed 's/^v//' || true)"
+  [ -n "$version" ] || die "could not parse a semantic version for '$tool' from: $raw"
   printf '%s' "$version"
 }
 
@@ -235,7 +253,7 @@ check_toolchain_versions() {
   cargo_raw="$(cargo --version 2>/dev/null || true)"
   [ -n "$rust_raw" ] || die "rustc is not installed. Install Rust $EXPECTED_RUST_VERSION with: rustup toolchain install $EXPECTED_RUST_VERSION"
   [ -n "$cargo_raw" ] || die "cargo is not installed. Install Rust $EXPECTED_RUST_VERSION with: rustup toolchain install $EXPECTED_RUST_VERSION"
-  rust_actual="$(extract_semver "$rust_raw")"
+  rust_actual="$(extract_semver rustc "$rust_raw")"
   if [ "$rust_actual" != "$EXPECTED_RUST_VERSION" ]; then
     echo "Toolchain drift detected for Rust." >&2
     echo "  Expected: $EXPECTED_RUST_VERSION" >&2
@@ -251,7 +269,7 @@ check_toolchain_versions() {
 
   cli_raw="$("$CLI_BIN" --version 2>/dev/null || true)"
   [ -n "$cli_raw" ] || die "$CLI_LABEL is not installed. Install version $EXPECTED_STELLAR_CLI_VERSION before deploying."
-  cli_actual="$(extract_semver "$cli_raw")"
+  cli_actual="$(extract_semver "$CLI_BIN" "$cli_raw")"
   if [ "$cli_actual" != "$EXPECTED_STELLAR_CLI_VERSION" ]; then
     echo "Toolchain drift detected for $CLI_LABEL." >&2
     echo "  Expected: $EXPECTED_STELLAR_CLI_VERSION" >&2

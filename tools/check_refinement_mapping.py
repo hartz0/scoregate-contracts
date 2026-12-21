@@ -103,9 +103,12 @@ def build_rust_index() -> dict:
             # modules: `mod name;` / `mod name {`
             for m in re.finditer(r"\bmod\s+([A-Za-z_]\w*)", text):
                 modules.add(m.group(1))
-            # functions (any visibility, including private helpers)
+            # functions (any visibility, including private helpers); an
+            # optional generic parameter list (`<T>`, `<T: Trait>`, ...) may
+            # appear between the identifier and the opening parenthesis, so
+            # the identifier is indexed independently of its generics.
             for m in re.finditer(
-                r"\bfn\s+([A-Za-z_]\w*)\s*\(", text
+                r"\bfn\s+([A-Za-z_]\w*)\s*(?:<[^<>()]*>\s*)?\(", text
             ):
                 add(m.group(1), "fn")
             # consts
@@ -395,6 +398,30 @@ def selftest() -> int:
         print("SELFTEST FAIL: injected bogus storage-key variant was not flagged")
         return 1
     print("SELFTEST PASS (3/3): injected bogus storage-key variant was flagged")
+
+    # 4. Generic function declarations are indexed independently of their
+    #    generic parameter list: `fn measure<T>(...)` must resolve from a
+    #    mapping call, while a misspelled name must still fail.
+    generic_index = dict(rust_index)
+    generic_index["measure"] = {"fn"}
+    with tempfile.TemporaryDirectory() as tmp:
+        good_mapping = Path(tmp) / "generic-good.md"
+        good_mapping.write_text("Call `measure(env, wallet)` here.\n",
+                                encoding="utf-8")
+        good_failures = check_mapping(good_mapping, generic_index, tla_index,
+                                      verbose=True)
+        if good_failures:
+            print("SELFTEST FAIL: generic fn `measure` call was not resolved")
+            return 1
+        bad_mapping = Path(tmp) / "generic-bad.md"
+        bad_mapping.write_text("Call `mesaure(env, wallet)` here.\n",
+                               encoding="utf-8")
+        bad_failures = check_mapping(bad_mapping, generic_index, tla_index,
+                                     verbose=True)
+    if not any(f[1] == "mesaure" for f in bad_failures):
+        print("SELFTEST FAIL: misspelled generic fn call was not flagged")
+        return 1
+    print("SELFTEST PASS (4/4): generic fn resolves, misspelled fn fails")
 
     print("")
     print("check_refinement_mapping self-test passed.")
