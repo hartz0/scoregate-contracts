@@ -69,6 +69,9 @@ pub fn validate_parameter_value(
         return Ok(());
     }
     if param_key == &param_key_history_depth() {
+        if new_value.len() != 4 {
+            return Err(Error::InvalidParameterValue);
+        }
         let depth = read_u32(new_value, 0)?;
         if depth == 0 || depth > constants::MAX_HISTORY_DEPTH {
             return Err(Error::InvalidHistoryDepth);

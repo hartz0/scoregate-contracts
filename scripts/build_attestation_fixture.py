@@ -207,6 +207,12 @@ def load_secret():
     return secret
 
 
+def _self_test_check(condition, message):
+    """Explicit check that survives `python -O` (unlike `assert`)."""
+    if not condition:
+        raise AssertionError("self-test failed: " + message)
+
+
 def self_test():
     golden = bytes([
         180, 179, 218, 207, 114, 222, 86, 231, 61, 229, 78, 206, 250, 240, 158, 39,
@@ -217,57 +223,33 @@ def self_test():
     digest = hashlib.sha256(preimage(
         wallet, "XLM_USDC", 42, True, False, 1_700_000_000, 90, 1,
         contract, bytes([9] * 32), bytes([7] * 32), 4)).digest()
-    assert digest == golden, "preimage digest does not match the golden vector"
-    secret = 0x1
-    r, s, recovery_id = sign_prehash(secret, digest)
-    assert recover(digest, r, s, recovery_id) == point_mul(secret, G)
+    _self_test_check(digest == golden, "preimage layout no longer matches the pinned golden digest")
+
+    # RFC 6979 vector for secp256k1 / SHA-256: key 1, message "Satoshi Nakamoto".
+    msg_digest = hashlib.sha256(b"Satoshi Nakamoto").digest()
+    r, s, recovery_id = sign_prehash(1, msg_digest)
+    _self_test_check(r == 0x934B1EA10A4B3C1757E2B0C017D0B6143CE3C9A7E6A4A49860D7A6AB210EE3D8, "r mismatch")
+    _self_test_check(s == 0x2442CE9D2B916064108014783E923EC36B49743E2FFA1C4496F01A512AAFD9E5, "s mismatch")
+    _self_test_check(recover(msg_digest, r, s, recovery_id) == G, "recovery did not return the public key")
+
+    # Strkey checksum: the all-zero ed25519 account key has a well-known address.
+    _self_test_check(strkey_payload("GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF") == bytes(32),
+                     "StrKey payload mismatch")
     print("self-test passed")
 
 
-def _bounded_int(option, value, low, high):
-    if value < low or value > high:
-        raise argparse.ArgumentTypeError(
-            "%s must be between %d and %d (got %d)" % (option, low, high, value)
-        )
-    return value
-
-
-def _score(value):
-    return _bounded_int("--score", value, 0, MAX_SCORE)
-
-
-def _nonce(value):
-    return _bounded_int("--nonce", value, 0, MAX_U64)
-
-
-def _timestamp(value):
-    return _bounded_int("--timestamp", value, 0, MAX_U64)
-
-
-def _confidence(value):
-    return _bounded_int("--confidence", value, 0, MAX_U32)
-
-
-def _model_version(value):
-    return _bounded_int("--model-version", value, 0, MAX_U32)
-
-
-def _contract_version(value):
-    return _bounded_int("--contract-version", value, 0, MAX_U32)
-
-
-def parse_args(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--contract", required=True)
-    parser.add_argument("--wallet", required=True)
-    parser.add_argument("--pair", required=True)
-    parser.add_argument("--score", required=True, type=_score)
-    parser.add_argument("--timestamp", required=True, type=_timestamp)
-    parser.add_argument("--confidence", required=True, type=_confidence)
-    parser.add_argument("--model-version", required=True, type=_model_version)
-    parser.add_argument("--contract-version", required=True, type=_contract_version)
-    parser.add_argument("--nonce", required=True, type=_nonce)
-    parser.add_argument("--network", required=True, choices=sorted(NETWORK_PASSPHRASES))
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    parser.add_argument("--contract")
+    parser.add_argument("--wallet")
+    parser.add_argument("--pair")
+    parser.add_argument("--score", type=int)
+    parser.add_argument("--timestamp", type=int)
+    parser.add_argument("--confidence", type=int)
+    parser.add_argument("--model-version", type=int)
+    parser.add_argument("--contract-version", type=int)
+    parser.add_argument("--nonce", type=int, default=0)
+    parser.add_argument("--network", choices=sorted(NETWORK_PASSPHRASES), default="testnet")
     parser.add_argument("--benford", action="store_true")
     parser.add_argument("--ml", action="store_true")
     parser.add_argument("--print-pubkey", action="store_true")
@@ -280,6 +262,20 @@ def main(argv=None):
     if args.self_test:
         self_test()
         return
+    parser.add_argument("--network", choices=sorted(NETWORK_PASSPHRASES), default="testnet")
+    parser.add_argument("--benford", action="store_true")
+    parser.add_argument("--ml", action="store_true")
+    parser.add_argument("--print-pubkey", action="store_true")
+    parser.add_argument("--self-test", action="store_true")
+    return parser.parse_args(argv)
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    if args.self_test:
+        self_test()
+        return
+
     secret = load_secret()
     if args.print_pubkey:
         point = point_mul(secret, G)
@@ -291,11 +287,30 @@ def main(argv=None):
         wallet_id = strkey_payload(args.wallet, WALLET_ADDRESS_KINDS)
     except ValueError as exc:
         sys.exit(str(exc))
+    network_id = hashlib.sha256(NETWORK
+    secret = load_secret()
+    if args.print_pubkey:
+        point = point_mul(secret, G)
+        print(compress(point).hex())
+        print((b"\x04" + point[0].to_bytes(32, "big") + point[1].to_bytes(32, "big")).hex())
+        return
+    required = ["contract", "wallet", "pair", "score", "timestamp", "confidence",
+                "model_version", "contract_version"]
+    missing = [name for name in required if getattr(args, name) is None]
+    if missing:
+        parser.error("missing required arguments: " + ", ".join("--" + m.replace("_", "-") for m in missing))
+
+    try:
+        contract_id = strkey_payload(args.contract, CONTRACT_ADDRESS_KINDS)
+        wallet_id = strkey_payload(args.wallet, WALLET_ADDRESS_KINDS)
+    except ValueError as exc:
+        sys.exit(str(exc))
     network_id = hashlib.sha256(NETWORK_PASSPHRASES[args.network].encode("ascii")).digest()
-    digest = hashlib.sha256(preimage(
+    buf = preimage(
         args.wallet, args.pair, args.score, args.benford, args.ml, args.timestamp,
         args.confidence, args.model_version, args.contract, network_id, contract_id,
-        args.contract_version)).digest()
+        args.contract_version)
+    digest = hashlib.sha256(buf).digest()
     r, s, recovery_id = sign_prehash(secret, digest)
     signature = r.to_bytes(32, "big") + s.to_bytes(32, "big") + bytes([recovery_id])
     fixture = {
@@ -311,9 +326,8 @@ def main(argv=None):
         "network": args.network,
         "contract_version": args.contract_version,
         "nonce": args.nonce,
-        "signature": base64.b64encode(signature).decode("ascii"),
-    }
-    print(json.dumps(fixture))
+        "signature": signature.hex(),
+    }))
 
 
 if __name__ == "__main__":
