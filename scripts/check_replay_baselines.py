@@ -20,6 +20,15 @@ REPLAY_DIR = os.path.join(ROOT, "tools", "replay")
 BASELINE = os.path.join(REPLAY_DIR, "baselines", "expected.json")
 REPLAY_FIXTURES = ["testdata/reference.ndjson", "testdata/versioned_v1.ndjson"]
 HASH_FIELDS = ["transactions_hash", "events_hash", "config_hash", "bundle_hash"]
+FAILURE_INJECTION_SCENARIOS = [
+    "corrupt_transaction",
+    "corrupt_event",
+    "corrupt_config",
+    "corrupt_bundle",
+    "missing_transaction",
+    "missing_event",
+    "missing_config",
+]
 
 
 def run_replay(*args):
@@ -30,9 +39,42 @@ def run_replay(*args):
     return done.stdout
 
 
+def is_header_line(line):
+    # Mirrors tools/replay/src/main.rs's process_snapshot: a line is a schema
+    # header only when it is the first non-blank line and parses as JSON with
+    # a mandatory integer "schema_version" field (see ReplayFileHeader in
+    # tools/replay/src/schema.rs). Any SnapshotEntry line lacks that field and
+    # is always counted.
+    try:
+        parsed = json.loads(line)
+    except ValueError:
+        return False
+    return isinstance(parsed, dict) and isinstance(parsed.get("schema_version"), int) and not isinstance(parsed.get("schema_version"), bool)
+
+
 def entry_count(relative):
     with open(os.path.join(REPLAY_DIR, relative), encoding="utf-8") as handle:
-        return sum(1 for line in handle if line.strip())
+        count = 0
+        first = True
+        for line in handle:
+            stripped = line.strip()
+            if not stripped:
+                continue
+            if first:
+                first = False
+                if is_header_line(stripped):
+                    continue
+            count += 1
+        return count
+
+
+def is_sha256_hex(value):
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]+", value):
+        return False
+    try:
+        return len(bytes.fromhex(value)) == 32
+    except ValueError:
+        return False
 
 
 def collect(problems):
@@ -41,26 +83,51 @@ def collect(problems):
         out = run_replay("replay", os.path.join(REPLAY_DIR, fixture))
         processed = re.search(r"^processed (\d+) entries$", out, re.M)
         facts = {"processed": int(processed.group(1)) if processed else None}
+        try:
+            bundle = json.loads(out)
+        except ValueError:
+            bundle = None
+            problems.append("%s: replay output is not valid JSON" % fixture)
         for field in HASH_FIELDS:
-            found = re.search(r'"%s":\s*"([0-9a-f]+)"' % field, out)
-            facts[field] = found.group(1) if found else None
+            value = bundle.get(field) if isinstance(bundle, dict) else None
+            facts[field] = value if isinstance(value, str) else None
         if facts["processed"] != entry_count(fixture):
             problems.append("%s: processed %s entries but the fixture has %d" % (fixture, facts["processed"], entry_count(fixture)))
         for field, value in facts.items():
             if value is None:
                 problems.append("%s: no %s in the replay output" % (fixture, field))
+            elif field in HASH_FIELDS and not is_sha256_hex(value):
+                problems.append("%s: %s is not a 32-byte SHA-256 digest: %r" % (fixture, field, value))
         result["replay"][fixture] = facts
 
     out = run_replay("failure-inject")
     for line in out.splitlines():
         if re.search(r"Scenario '.*' error:", line):
             problems.append("failure injection reported: " + line.strip())
+    entries = [l.strip() for l in out.splitlines() if l.startswith("scenario=")]
+    processed = [l.strip() for l in out.splitlines() if re.match(r"\s*Scenario '.*' processed \d+ entries", l)]
     result["failure_injection"] = {
-        "entries": [l.strip() for l in out.splitlines() if l.startswith("scenario=")],
-        "processed": [l.strip() for l in out.splitlines() if re.match(r"\s*Scenario '.*' processed \d+ entries", l)],
+        "entries": entries,
+        "processed": processed,
     }
-    if not result["failure_injection"]["entries"]:
+    if not entries:
         problems.append("failure injection produced no per-entry results")
+    reported_scenarios = set()
+    for line in entries:
+        match = re.match(r"scenario=([^\s]+)", line)
+        if match:
+            reported_scenarios.add(match.group(1))
+    expected_scenarios = set(FAILURE_INJECTION_SCENARIOS)
+    missing = sorted(expected_scenarios - reported_scenarios)
+    unexpected = sorted(reported_scenarios - expected_scenarios)
+    if missing:
+        problems.append("failure injection missing expected scenarios: " + ", ".join(missing))
+    if unexpected:
+        problems.append("failure injection reported unexpected scenarios: " + ", ".join(unexpected))
+    for scenario in FAILURE_INJECTION_SCENARIOS:
+        count = sum(1 for line in entries if re.match(r"scenario=%s(?:\s|$)" % re.escape(scenario), line))
+        if count == 0:
+            problems.append("failure injection scenario %s produced no per-entry results" % scenario)
     return result
 
 

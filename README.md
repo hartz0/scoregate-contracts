@@ -859,3 +859,21 @@ Contributions are welcome. ScoreGate is an open-source public good built for the
 
 <!-- handsoff-issue-538 -->
 - #538: Prevent percentile documentation from prescribing an unreachable error
+
+<!-- handsoff-issue-540 -->
+- #540: Report quorum loss when every registered shard is administratively unhealthy
+
+<!-- handsoff-issue-552 -->
+- #552: Allocate rotation action IDs in the parent shell
+
+<!-- handsoff-issue-572 -->
+- #572: Record a snapshot input digest in replay evidence
+
+<!-- handsoff-issue-573 -->
+- #573: Report the actual replay contract configuration in evidence bundles
+
+<!-- handsoff-issue-574 -->
+- #574: Bound replay memory independently of NDJSON file length
+
+<!-- handsoff-issue-575 -->
+- #575: Reject unrepresentable asset symbols before replay host allocation
