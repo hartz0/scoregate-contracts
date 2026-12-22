@@ -432,8 +432,12 @@ def selftest() -> int:
     """Verify the checker passes on the real mapping and fails on bad input."""
     failures = 0
 
-    # 1. Passes on the real (fixed) mapping.
-    real_failures = check_mapping(MAPPING, rust_index, tla_index, verbose=True)
+    # 1. Passes on the selected (fixed) mapping.
+    try:
+        real_failures = check_mapping(mapping, rust_index, tla_index, verbose=True)
+    except UnterminatedFenceError as exc:
+        print(f"SELFTEST FAIL: {mapping.name}: {exc}")
+        return 1
     if real_failures:
         print("SELFTEST FAIL: real mapping must pass, but failed on:")
         for line_no, sym, kind, span in real_failures:
@@ -485,7 +489,7 @@ def main() -> int:
     args = parser.parse_args()
 
     if args.selftest:
-        return selftest()
+        return selftest(args.mapping)
 
     return 0 if run_check(MAPPING) else 1
 
